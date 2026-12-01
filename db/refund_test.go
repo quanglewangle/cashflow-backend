@@ -20,8 +20,11 @@ func TestRefundPriorPeriod(t *testing.T) {
 		{day(2026, 11, 9), 2026, 11, true},
 		// After the payment date: too late for November.
 		{day(2026, 11, 10), 2026, 11, false},
+		// On the statement day it's still pending, so it misses that statement
+		// and can come off November's bill.
+		{day(2026, 10, 14), 2026, 11, true},
 		// Before the statement closes it's already on the upcoming bill; the prior one was paid 9 Oct.
-		{day(2026, 10, 14), 2026, 10, false},
+		{day(2026, 10, 13), 2026, 10, false},
 		// Year boundary.
 		{day(2026, 12, 20), 2027, 1, true},
 	}

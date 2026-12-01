@@ -359,13 +359,31 @@ func UpdateCreditCard(id int64, c CreditCard) error {
 // payment_due_month_offset -- this is the real per-transaction tracking
 // requested instead of a flat monthly estimate.
 
-// paymentPeriodFor works out which (year, month) a purchase's payment
-// falls in: first the statement it belongs to (the next statement_day
-// on/after the purchase date), then payment_due_month_offset months
-// after that statement's month.
-func paymentPeriodFor(card CreditCard, purchaseDate time.Time) (year, month int) {
-	year, month = purchaseDate.Year(), int(purchaseDate.Month())
-	if purchaseDate.Day() > card.StatementDay {
+// paymentPeriodFor works out which (year, month) a charge's payment falls
+// in: first the statement it lands on, then payment_due_month_offset months
+// after that statement's month. A charge made on the statement day itself is
+// still pending when that statement is drawn up (they sit pending for a day
+// or two), so it lands on the following month's statement -- only charges
+// strictly before statement_day make that month's.
+func paymentPeriodFor(card CreditCard, chargeDate time.Time) (year, month int) {
+	year, month = chargeDate.Year(), int(chargeDate.Month())
+	if chargeDate.Day() >= card.StatementDay {
+		year, month = nextPeriod(year, month)
+	}
+	for i := 0; i < card.PaymentDueMonthOffset; i++ {
+		year, month = nextPeriod(year, month)
+	}
+	return year, month
+}
+
+// checkpointPaymentPeriod is the payment period a card checkpoint anchors.
+// Unlike a charge, a checkpoint dated on the statement day is that
+// statement's own closing balance, so it belongs to the bill that statement
+// produces -- only a checkpoint strictly after statement_day moves on to the
+// next one.
+func checkpointPaymentPeriod(card CreditCard, checkpointDate time.Time) (year, month int) {
+	year, month = checkpointDate.Year(), int(checkpointDate.Month())
+	if checkpointDate.Day() > card.StatementDay {
 		year, month = nextPeriod(year, month)
 	}
 	for i := 0; i < card.PaymentDueMonthOffset; i++ {
@@ -814,7 +832,8 @@ func prevPeriod(year, month int) (int, int) {
 
 // windowEndForPeriod returns the statement-close date that determines
 // payment period (year, month) -- the latest date D for which
-// paymentPeriodFor(card, D) == (year, month). Used to pro-rate a card's
+// checkpointPaymentPeriod(card, D) == (year, month); charges on D itself
+// already roll to the next statement (see paymentPeriodFor). Used to pro-rate a card's
 // auto-sundries buffer against how much of that window a checkpoint has
 // already covered (see proRatedSundries).
 func windowEndForPeriod(card CreditCard, year, month int) time.Time {
@@ -861,8 +880,7 @@ func proRatedSundries(card CreditCard, year, month int, decayPerWeek *float64, c
 }
 
 // latestCardCheckpointForPeriod finds the most recent checkpoint for this
-// card whose own date maps (via paymentPeriodFor, the same rule used for
-// purchases) to this same payment period -- i.e. it was taken partway
+// card whose own date maps (via checkpointPaymentPeriod) to this same payment period -- i.e. it was taken partway
 // through the statement cycle that pays out in (year, month).
 func latestCardCheckpointForPeriod(card CreditCard, year, month int) (cp CardCheckpoint, found bool, err error) {
 	rows, err := database.Query(`
@@ -880,7 +898,7 @@ func latestCardCheckpointForPeriod(card CreditCard, year, month int) (cp CardChe
 			return CardCheckpoint{}, false, err
 		}
 		cpDate := time.Date(c.PeriodYear, time.Month(c.PeriodMonth), c.PeriodDay, 0, 0, 0, 0, time.UTC)
-		py, pm := paymentPeriodFor(card, cpDate)
+		py, pm := checkpointPaymentPeriod(card, cpDate)
 		if py != year || pm != month {
 			continue
 		}
@@ -1515,7 +1533,7 @@ func addEntry(e Entry) (int64, error) {
 		return id, err
 	}
 	if e.RecurringItemID == nil && e.CreditCardID != nil {
-		if err := recalculateCardEntry(*e.CreditCardID, e.PeriodYear, e.PeriodMonth); err != nil {
+		if err := recalculateCardEntryForExtra(*e.CreditCardID, e.PeriodYear, e.PeriodMonth, e.DueDay); err != nil {
 			return id, err
 		}
 	}
@@ -1603,7 +1621,9 @@ func updateEntry(id int64, e Entry) error {
 	if err := recalcIfNotRepayment(oldCreditCardID, oldRecurringItemID, oldDueDay); err != nil {
 		return err
 	}
-	if (oldCreditCardID == nil) != (e.CreditCardID == nil) ||
+	dueDayChanged := (oldDueDay == nil) != (e.DueDay == nil) ||
+		(oldDueDay != nil && e.DueDay != nil && *oldDueDay != *e.DueDay)
+	if dueDayChanged || (oldCreditCardID == nil) != (e.CreditCardID == nil) ||
 		(oldCreditCardID != nil && e.CreditCardID != nil && *oldCreditCardID != *e.CreditCardID) {
 		if err := recalcIfNotRepayment(e.CreditCardID, e.RecurringItemID, e.DueDay); err != nil {
 			return err
@@ -1674,15 +1694,16 @@ func deleteEntry(id int64) error {
 	var recurringItemID *int64
 	var creditCardID *int64
 	var periodYear, periodMonth int
-	_ = database.QueryRow(`SELECT recurring_item_id, credit_card_id, period_year, period_month FROM entries WHERE id=$1`, id).
-		Scan(&recurringItemID, &creditCardID, &periodYear, &periodMonth)
+	var dueDay *int
+	_ = database.QueryRow(`SELECT recurring_item_id, credit_card_id, period_year, period_month, due_day FROM entries WHERE id=$1`, id).
+		Scan(&recurringItemID, &creditCardID, &periodYear, &periodMonth, &dueDay)
 
 	_, err := database.Exec(`DELETE FROM entries WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
 	if recurringItemID == nil && creditCardID != nil {
-		return recalculateCardEntry(*creditCardID, periodYear, periodMonth)
+		return recalculateCardEntryForExtra(*creditCardID, periodYear, periodMonth, dueDay)
 	}
 	if recurringItemID != nil {
 		var cardID *int64
@@ -2262,7 +2283,7 @@ func AddCardCheckpoint(creditCardID int64, year, month, day int, balance float64
 		return id, nil, err
 	}
 	checkpointDate := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
-	py, pm := paymentPeriodFor(card, checkpointDate)
+	py, pm := checkpointPaymentPeriod(card, checkpointDate)
 	oneOffs, err := GetCardTaggedOneOffs(creditCardID, py, pm)
 	if err != nil {
 		return id, nil, err
@@ -2283,7 +2304,8 @@ func GetCardTaggedOneOffs(cardID int64, year, month int) ([]Entry, error) {
 		       decay_per_week, decay_start_date, decay_end_date, auto_sundries, decay_per_day, holiday_id
 		FROM entries WHERE credit_card_id = $1 AND recurring_item_id IS NULL
 		AND period_year = $2 AND period_month = $3 AND holiday_id IS NULL AND present_occasion_id IS NULL
-		ORDER BY due_day NULLS LAST, id`, cardID, year, month)
+		AND due_day IS NULL
+		ORDER BY id`, cardID, year, month)
 	if err != nil {
 		return nil, err
 	}
@@ -2326,12 +2348,14 @@ func scanCardTaggedEntries(rows *sql.Rows) ([]Entry, error) {
 	return out, nil
 }
 
-// cardTaggedExtraDate is the calendar date a card-tagged recurring item's
-// entry lands on the card (its natural period plus due_day, clamped to the
-// month's length). ok=false for a true one-off or an entry with no due_day,
-// neither of which carries a date to place it before or after anything.
+// cardTaggedExtraDate is the calendar date a card-tagged entry lands on the
+// card (its period plus due_day, clamped to the month's length) -- a
+// recurring item's natural occurrence, or a one-off added on the day it's
+// charged (e.g. a car service on the 14th). ok=false for an entry with no
+// due_day (a sundries/holiday/presents buffer), which is filed directly
+// under the payment period it belongs to instead.
 func cardTaggedExtraDate(e Entry) (date time.Time, ok bool) {
-	if e.RecurringItemID == nil || e.DueDay == nil {
+	if e.DueDay == nil {
 		return time.Time{}, false
 	}
 	day := *e.DueDay
@@ -2344,9 +2368,9 @@ func cardTaggedExtraDate(e Entry) (date time.Time, ok bool) {
 // extraCoveredByCheckpoint reports whether a card-tagged extra is already
 // baked into a checkpoint's balance -- the same rule a card_purchases row
 // gets (dated on or before the checkpoint = already posted), so it isn't
-// added on top a second time. Only dated recurring-item extras qualify; a
-// sundries buffer is pro-rated against the checkpoint separately (see
-// adjustAutoSundriesForCheckpoint), and other true one-offs are undated.
+// added on top a second time. Only dated extras qualify; a sundries buffer
+// is pro-rated against the checkpoint separately (see
+// adjustAutoSundriesForCheckpoint), and other undated buffers aren't placed.
 func extraCoveredByCheckpoint(e Entry, checkpointDate time.Time) bool {
 	date, ok := cardTaggedExtraDate(e)
 	return ok && !date.After(checkpointDate)
@@ -2363,15 +2387,15 @@ func extraCoveredByCheckpoint(e Entry, checkpointDate time.Time) bool {
 // "these might be redundant now" hint, which must stay scoped to
 // GetCardTaggedOneOffs's narrower true-one-offs-only set.
 //
-// A true one-off (recurring_item_id IS NULL) is already stored under the
-// payment period it belongs to -- the user picks that period explicitly
-// when adding it -- so it's matched directly. A card-tagged recurring
-// item's entry, though, is generated by GeneratePeriodEntries at whatever
-// calendar month it naturally recurs in, due_day as-is, with no
-// statement-cycle translation (so the Cashflow tab still shows it on its
-// own due date) -- so it's folded in here based on which payment period
-// paymentPeriodFor would attribute a same-day purchase to, not its raw
-// period_year/period_month. paymentPeriodFor only ever pushes a date
+// An undated entry (due_day IS NULL -- a sundries, holiday or presents
+// buffer) is already stored under the payment period it belongs to, so it's
+// matched directly. A dated one -- a card-tagged recurring item's entry
+// (generated at whatever calendar month it naturally recurs in), or a one-off
+// added on the day it's charged -- is stored under its own calendar month,
+// due_day as-is, with no statement-cycle translation (so the Cashflow tab
+// still shows it on its own date) -- so it's folded in based on which
+// payment period paymentPeriodFor attributes a same-day charge to, not its
+// raw period_year/period_month. paymentPeriodFor only ever pushes a date
 // forward by the statement-day check (0 or 1 month) plus
 // payment_due_month_offset months, so an entry whose payment period is
 // (year, month) can only have its natural period at (year, month) stepped
@@ -2387,49 +2411,40 @@ func GetCardTaggedExtras(cardID int64, year, month int) ([]Entry, error) {
 		repaymentItemID = item.id
 	}
 
-	oneOffRows, err := database.Query(`
+	undatedRows, err := database.Query(`
 		SELECT id, recurring_item_id, category_id, period_year, period_month,
 		       name, item_type, planned_amount, actual_amount, status, credit_card_id, due_day,
 		       decay_per_week, decay_start_date, decay_end_date, auto_sundries, decay_per_day, holiday_id
-		FROM entries WHERE credit_card_id = $1 AND recurring_item_id IS NULL
-		AND period_year = $2 AND period_month = $3
-		ORDER BY due_day NULLS LAST, id`, cardID, year, month)
+		FROM entries WHERE credit_card_id = $1 AND due_day IS NULL
+		AND recurring_item_id IS DISTINCT FROM $2
+		AND period_year = $3 AND period_month = $4
+		ORDER BY id`, cardID, repaymentItemID, year, month)
 	if err != nil {
 		return nil, err
 	}
-	out, err := scanCardTaggedEntries(oneOffRows)
+	out, err := scanCardTaggedEntries(undatedRows)
 	if err != nil {
 		return nil, err
 	}
 
 	y1, m1 := stepBackMonths(year, month, card.PaymentDueMonthOffset)
 	y2, m2 := prevPeriod(y1, m1)
-	recurringRows, err := database.Query(`
+	datedRows, err := database.Query(`
 		SELECT id, recurring_item_id, category_id, period_year, period_month,
 		       name, item_type, planned_amount, actual_amount, status, credit_card_id, due_day,
 		       decay_per_week, decay_start_date, decay_end_date, auto_sundries, decay_per_day, holiday_id
-		FROM entries WHERE credit_card_id = $1 AND recurring_item_id IS NOT NULL
-		AND recurring_item_id != $2
+		FROM entries WHERE credit_card_id = $1 AND due_day IS NOT NULL
+		AND recurring_item_id IS DISTINCT FROM $2
 		AND ((period_year=$3 AND period_month=$4) OR (period_year=$5 AND period_month=$6))
-		ORDER BY due_day NULLS LAST, id`, cardID, repaymentItemID, y1, m1, y2, m2)
+		ORDER BY period_year, period_month, due_day, id`, cardID, repaymentItemID, y1, m1, y2, m2)
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := scanCardTaggedEntries(recurringRows)
+	candidates, err := scanCardTaggedEntries(datedRows)
 	if err != nil {
 		return nil, err
 	}
 	for _, e := range candidates {
-		if e.DueDay == nil {
-			// Defensive: no day to project from (shouldn't happen for
-			// anything GeneratePeriodEntries creates today, since every
-			// frequency it auto-generates sets due_day) -- fall back to the
-			// pre-fix direct match so nothing silently vanishes.
-			if e.PeriodYear == year && e.PeriodMonth == month {
-				out = append(out, e)
-			}
-			continue
-		}
 		date, _ := cardTaggedExtraDate(e)
 		py, pm := paymentPeriodFor(card, date)
 		if py == year && pm == month {
@@ -2531,14 +2546,14 @@ func CurrentCardBalance(cardID int64) (balance float64, found bool, err error) {
 
 // recalculateCheckpointPeriod recalculates the payment-period entry that a
 // checkpoint dated (year, month, day) falls into, using the same
-// paymentPeriodFor rule applied to purchases.
+// checkpointPaymentPeriod rule.
 func recalculateCheckpointPeriod(creditCardID int64, year, month, day int) error {
 	card, err := getCreditCard(creditCardID)
 	if err != nil {
 		return err
 	}
 	checkpointDate := time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC)
-	py, pm := paymentPeriodFor(card, checkpointDate)
+	py, pm := checkpointPaymentPeriod(card, checkpointDate)
 	if err := adjustAutoSundriesForCheckpoint(card, py, pm); err != nil {
 		return err
 	}

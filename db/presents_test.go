@@ -38,8 +38,9 @@ func TestPresentHolds(t *testing.T) {
 			dec += h.amount
 		}
 	}
-	// 1..14 Nov is 14 of 55 days.
-	if want := math.Floor(50000*14/55) / 100; math.Abs(dec-want) > 0.001 {
+	// 1..13 Nov is 13 of 55 days (a charge on the 14th, statement day, is
+	// still pending and rolls to the next statement).
+	if want := math.Floor(50000*13/55) / 100; math.Abs(dec-want) > 0.001 {
 		t.Errorf("Christmas on the Dec bill = %v, want %v", dec, want)
 	}
 	if got := sum(holds, 2, d(2026, 12, 26), d(2027, 3, 10)); got != 300 {
